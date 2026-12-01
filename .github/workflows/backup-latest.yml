@@ -1,0 +1,97 @@
+name: Backup latest Reader snapshot
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/backup-latest.yml'
+permissions:
+  contents: read
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Export tracked source and release resources
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/reader-backup"
+          mkdir -p "$out/source" "$out/releases" "$out/metadata"
+          git archive HEAD | tar -xf - -C "$out/source"
+          git rev-parse HEAD > "$out/COMMIT.txt"
+          gh api "repos/$GITHUB_REPOSITORY" > "$out/metadata/repository.json"
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$out/metadata/releases.json"
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/issues?state=all&per_page=100" > "$out/metadata/issues.json"
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls?state=all&per_page=100" > "$out/metadata/pulls.json"
+          # Preserve the signing identity and model resources; do not archive historical APKs.
+          for tag in kapijuja-reader-dev-signing-v1 kapijuja-silero-v5_5-android-v1; do
+            mkdir -p "$out/releases/$tag"
+            gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "$out/releases/$tag"
+          done
+          test -s "$out/releases/kapijuja-reader-dev-signing-v1/debug.keystore.enc"
+      - name: Restore signing key for fresh APK build
+        env:
+          SIGNING_ARCHIVE_PASSWORD: ${{ secrets.KAPIJUJA_SIGNING_ARCHIVE_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$SIGNING_ARCHIVE_PASSWORD"
+          mkdir -p "$HOME/.android"
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 \
+            -in "$RUNNER_TEMP/reader-backup/releases/kapijuja-reader-dev-signing-v1/debug.keystore.enc" \
+            -out "$HOME/.android/debug.keystore" -pass env:SIGNING_ARCHIVE_PASSWORD
+          keytool -list -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey >/dev/null
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Prepare Android SDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+      - name: Build current APK
+        run: |
+          set -euo pipefail
+          gradle :app:assembleDebug --stacktrace
+          mkdir -p "$RUNNER_TEMP/reader-backup/apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "$RUNNER_TEMP/reader-backup/apk/kapijuja-reader.apk"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$RUNNER_TEMP/reader-backup/apk/kapijuja-reader.apk" > "$RUNNER_TEMP/reader-backup/apk/signature.txt"
+      - name: Create recovery instructions and verify archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/reader-backup"
+          cat > "$out/RESTORE.txt" <<'EOF'
+          Latest source snapshot (no Git history). COMMIT.txt identifies the source.
+          Copy source/ into a new empty GitHub repository and commit every tracked file,
+          including .github/workflows. Restore the release tags and their assets under
+          releases/ before enabling builds, and set the Actions secret
+          KAPIJUJA_SIGNING_ARCHIVE_PASSWORD to its ORIGINAL value.
+          This password is deliberately not exported into a public Actions artifact.
+          Without it the original encrypted signing key cannot be decrypted.
+          Provider API keys are entered on the Android device and are not in GitHub.
+          apk/ contains a newly built and verified APK from this exact source snapshot.
+          metadata/ contains repository, release, issue and PR descriptions for reference.
+          GitHub private settings and original issue/PR ids cannot be recreated from this snapshot.
+          Validate file integrity with sha256sum -c SHA256SUMS.
+          EOF
+          cd "$out"
+          find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+          sha256sum -c SHA256SUMS >/dev/null
+          tar -czf "$RUNNER_TEMP/kapijuja-reader-latest.tar.gz" .
+          tar -tzf "$RUNNER_TEMP/kapijuja-reader-latest.tar.gz" >/dev/null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kapijuja-reader-latest-backup
+          path: ${{ runner.temp }}/kapijuja-reader-latest.tar.gz
+          if-no-files-found: error
+          retention-days: 30
